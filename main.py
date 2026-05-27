@@ -17,6 +17,8 @@ import argparse
 import json
 import os
 import sys
+import contextlib
+import io
 
 from anthropic import Anthropic
 from dotenv import load_dotenv
@@ -92,16 +94,31 @@ def parse_args() -> argparse.Namespace:
 
 # ── Agentic loop ───────────────────────────────────────────────────────────────
 
-def run_agent(args: argparse.Namespace) -> None:
+def _make_client() -> Anthropic:
+    """Build Anthropic client, preferring API key then OAuth Bearer token."""
     api_key = os.getenv("ANTHROPIC_API_KEY")
-    if not api_key:
-        console.print(
-            "[bold red]Error:[/bold red] ANTHROPIC_API_KEY not set. "
-            "Copy .env.example → .env and add your key."
-        )
-        sys.exit(1)
+    if api_key:
+        return Anthropic(api_key=api_key)
 
-    client = Anthropic(api_key=api_key)
+    # Claude Code remote environment: read OAuth token from the session file
+    token_file = os.getenv("CLAUDE_SESSION_INGRESS_TOKEN_FILE", "")
+    if token_file:
+        try:
+            token = open(token_file).read().strip()
+            if token:
+                return Anthropic(auth_token=token)
+        except OSError:
+            pass
+
+    console.print(
+        "[bold red]Error:[/bold red] No API credentials found.\n"
+        "Set ANTHROPIC_API_KEY in your environment or .env file."
+    )
+    sys.exit(1)
+
+
+def run_agent(args: argparse.Namespace) -> None:
+    client = _make_client()
     print_banner()
 
     # Build user instructions
@@ -125,6 +142,10 @@ def run_agent(args: argparse.Namespace) -> None:
         console.print(f"[dim]Sector filter: {args.sector}[/dim]")
     console.print()
 
+    # Reset the fetch cache for a fresh run
+    import tools as _tools_module
+    _tools_module._fetched_cache.clear()
+
     all_scored: list[dict] = []
     iteration = 0
 
@@ -132,13 +153,14 @@ def run_agent(args: argparse.Namespace) -> None:
         iteration += 1
 
         with console.status(f"[dim]Agent thinking … (step {iteration})[/dim]", spinner="dots"):
-            response = client.messages.create(
+            with client.messages.stream(
                 model="claude-sonnet-4-6",
-                max_tokens=8192,
+                max_tokens=16000,
                 system=SYSTEM_PROMPT,
                 tools=TOOL_SCHEMAS,
                 messages=messages,
-            )
+            ) as stream:
+                response = stream.get_final_message()
 
         messages.append({"role": "assistant", "content": response.content})
 
@@ -185,7 +207,9 @@ def run_agent(args: argparse.Namespace) -> None:
                         detail = f"{tool_input.get('symbol')} / {tool_input.get('period', '3y')}"
                     print_tool_call(tool_name, detail)
 
-                result = execute_tool(tool_name, tool_input)
+                # suppress yfinance 403 noise to stderr
+                with contextlib.redirect_stderr(io.StringIO()):
+                    result = execute_tool(tool_name, tool_input)
 
                 # Cache scored results for local rendering
                 if tool_name == "calculate_multibagger_scores" and isinstance(result, list):

@@ -69,7 +69,9 @@ TOOL_SCHEMAS: list[dict] = [
             "Score each stock 0-10 on multi-bagger potential using eight weighted "
             "criteria: revenue CAGR, profit CAGR, ROE, ROCE, debt/equity, net margin, "
             "free cash flow, and valuation. Returns a ranked list; filter by min_score=8 "
-            "to surface the strongest candidates."
+            "to surface the strongest candidates. "
+            "IMPORTANT: Do NOT pass stocks_data — leave it empty ([]) and the tool "
+            "automatically uses all data accumulated from previous fetch_fundamental_data calls."
         ),
         "input_schema": {
             "type": "object",
@@ -77,14 +79,14 @@ TOOL_SCHEMAS: list[dict] = [
                 "stocks_data": {
                     "type": "array",
                     "items": {"type": "object"},
-                    "description": "List of stock objects from fetch_fundamental_data.",
+                    "description": "Leave empty ([]) — tool uses the internal fetch cache automatically.",
                 },
                 "min_score": {
                     "type": "number",
                     "description": "Only return stocks at or above this score (default 0).",
                 },
             },
-            "required": ["stocks_data"],
+            "required": [],
         },
     },
     {
@@ -109,8 +111,8 @@ TOOL_SCHEMAS: list[dict] = [
         "name": "generate_stock_report",
         "description": (
             "Compile a structured investment summary for the top multi-bagger candidates. "
-            "Call this after filtering to stocks with score > 8. Returns a JSON object "
-            "the agent can use to write its final markdown report."
+            "Call this after calculate_multibagger_scores. Pass top_stocks as the list "
+            "returned by calculate_multibagger_scores (only the scored objects, not the raw data)."
         ),
         "input_schema": {
             "type": "object",
@@ -181,6 +183,11 @@ def get_stock_universe(sector: Optional[str] = None) -> dict:
         "stocks_by_sector": STOCK_UNIVERSE,
         "total_stocks": sum(len(v) for v in STOCK_UNIVERSE.values()),
     }
+
+
+# ── Server-side data cache (avoids re-sending large payloads to the model) ────
+
+_fetched_cache: list[dict] = []   # accumulates all fetched stock records
 
 
 # ── Tool: fetch_fundamental_data ──────────────────────────────────────────────
@@ -264,14 +271,28 @@ def fetch_fundamental_data(symbols: list[str]) -> list[dict]:
             else:
                 results.append({"symbol": symbol, "status": "error", "error": str(exc)[:120]})
 
-    return results
+    # Accumulate into cache
+    _fetched_cache.extend(results)
+
+    # Return a compact summary so the tool result doesn't flood the context
+    ok = [r for r in results if r.get("status") == "ok"]
+    return {
+        "fetched_this_batch": len(results),
+        "ok_this_batch": len(ok),
+        "total_in_cache": len(_fetched_cache),
+        "symbols_ok": [r["symbol"] for r in ok],
+        "symbols_failed": [r["symbol"] for r in results if r.get("status") != "ok"],
+    }
 
 
 # ── Tool: calculate_multibagger_scores ────────────────────────────────────────
 
 def calculate_multibagger_scores(
-    stocks_data: list[dict], min_score: float = 0.0
+    stocks_data: list[dict] | None, min_score: float = 0.0
 ) -> list[dict]:
+    # If no data passed, use the accumulated cache from fetch_fundamental_data calls
+    if not stocks_data:
+        stocks_data = _fetched_cache
     scored: list[dict] = []
 
     for stock in stocks_data:
